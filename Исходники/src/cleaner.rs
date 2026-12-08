@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use rayon::prelude::*;
 
-use crate::sys;
+use crate::{ntfs, sys};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Group {
@@ -91,6 +91,7 @@ pub struct Stats {
     pub freed_bytes: AtomicU64,
     pub deleted_files: AtomicU64,
     pub skipped_files: AtomicU64,
+    pub elapsed_ms: AtomicU64,
     pub state: AtomicU8,
 }
 
@@ -114,6 +115,10 @@ pub struct Engine {
     pub busy: AtomicBool,
     pub cancel: AtomicBool,
     pub phase: Mutex<String>,
+    pool: rayon::ThreadPool,
+    pub threads: usize,
+    /// Время начала очистки (для расчёта скорости).
+    pub clean_started: Mutex<Option<std::time::Instant>>,
 }
 
 pub struct Summary {
@@ -135,11 +140,18 @@ enum Target {
 
 impl Engine {
     pub fn new() -> Self {
+        Self::with_threads(sys::system_info().io_threads())
+    }
+
+    pub fn with_threads(threads: usize) -> Self {
         Engine {
             stats: CATEGORIES.iter().map(|_| Stats::default()).collect(),
             busy: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             phase: Mutex::new(String::new()),
+            pool: rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap(),
+            threads,
+            clean_started: Mutex::new(None),
         }
     }
 
@@ -172,12 +184,15 @@ impl Engine {
             st.found_files.store(0, Relaxed);
             st.set(if sel[i] { CatState::Scanning } else { CatState::Idle });
         }
-        (0..CATEGORIES.len()).into_par_iter().filter(|&i| sel[i]).for_each(|i| {
+        self.pool.install(|| (0..CATEGORIES.len()).into_par_iter().filter(|&i| sel[i]).for_each(|i| {
             let st = &self.stats[i];
             let cat = &CATEGORIES[i];
             match cat.special {
                 Special::RecycleBin => {
-                    st.found_bytes.store(sys::recycle_bin_size(), Relaxed);
+                    targets(cat.id).par_iter().for_each(|t| self.scan_target(t, st));
+                    if st.found_bytes.load(Relaxed) == 0 {
+                        st.found_bytes.store(sys::recycle_bin_size(), Relaxed);
+                    }
                 }
                 Special::Hibernation => {
                     st.found_bytes.store(root_file_size("hiberfil.sys"), Relaxed);
@@ -188,7 +203,7 @@ impl Engine {
                 }
             }
             st.set(CatState::Scanned);
-        });
+        }));
         self.set_phase(if self.cancel.load(Relaxed) { "Остановлено" } else { "Анализ завершён" });
     }
 
@@ -197,38 +212,48 @@ impl Engine {
         self.cancel.store(false, Relaxed);
         sys::enable_privileges();
         self.set_phase("Очистка…");
+        *self.clean_started.lock().unwrap() = Some(std::time::Instant::now());
         for (i, st) in self.stats.iter().enumerate() {
             st.freed_bytes.store(0, Relaxed);
             st.deleted_files.store(0, Relaxed);
             st.skipped_files.store(0, Relaxed);
+            st.elapsed_ms.store(0, Relaxed);
             if sel[i] {
                 st.set(CatState::Cleaning);
             }
         }
         // Обычные категории — параллельно.
-        (0..CATEGORIES.len())
+        self.pool.install(|| (0..CATEGORIES.len())
             .into_par_iter()
             .filter(|&i| sel[i] && CATEGORIES[i].special != Special::Dism && CATEGORIES[i].special != Special::Hibernation)
             .for_each(|i| {
                 let st = &self.stats[i];
                 let cat = &CATEGORIES[i];
+                let t0 = std::time::Instant::now();
                 if cat.special == Special::RecycleBin {
-                    let before = sys::recycle_bin_size();
-                    sys::empty_recycle_bin();
-                    let after = sys::recycle_bin_size();
-                    st.freed_bytes.store(before.saturating_sub(after), Relaxed);
+                    // Напрямую через NT-движок: в десятки раз быстрее, чем SHEmptyRecycleBin.
+                    targets(cat.id).par_iter().for_each(|t| self.clean_target(t, st));
+                    // Остатки (например, нет прав на чужие корзины) — штатным способом.
+                    let rest = sys::recycle_bin_size();
+                    if rest > 0 {
+                        sys::empty_recycle_bin();
+                        st.freed_bytes.fetch_add(rest.saturating_sub(sys::recycle_bin_size()), Relaxed);
+                    }
+                    sys::refresh_recycle_bin_icon();
                 } else {
                     targets(cat.id).par_iter().for_each(|t| self.clean_target(t, st));
                 }
+                st.elapsed_ms.store(t0.elapsed().as_millis() as u64, Relaxed);
                 st.found_bytes.store(0, Relaxed);
                 st.set(CatState::Done);
-            });
+            }));
         // Долгие системные операции — по очереди.
         for (i, cat) in CATEGORIES.iter().enumerate() {
             if !sel[i] || self.cancel.load(Relaxed) {
                 continue;
             }
             let st = &self.stats[i];
+            let t0 = std::time::Instant::now();
             match cat.special {
                 Special::Hibernation => {
                     self.set_phase("Отключение гибернации…");
@@ -250,8 +275,9 @@ impl Engine {
                     st.freed_bytes.store(after.saturating_sub(before), Relaxed);
                     st.set(CatState::Done);
                 }
-                _ => {}
+                _ => continue,
             }
+            st.elapsed_ms.store(t0.elapsed().as_millis() as u64, Relaxed);
         }
         for (i, st) in self.stats.iter().enumerate() {
             if sel[i] {
@@ -259,7 +285,49 @@ impl Engine {
             }
         }
         self.set_phase(if self.cancel.load(Relaxed) { "Остановлено" } else { "Очистка завершена" });
+        self.write_diagnostics(sel);
         self.summary(sel)
+    }
+
+    /// Отчёт о последней очистке: сколько и как быстро удалилось по каждой категории.
+    /// Помогает понять, что именно тормозит на конкретном ПК.
+    fn write_diagnostics(&self, sel: &[bool]) {
+        let si = sys::system_info();
+        let total_ms = self
+            .clean_started
+            .lock()
+            .unwrap()
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let mut out = format!(
+            "C+ Cleaner {} · {}\nCPU: {} ({} лог. ядер)\nДиск C: {} · потоков удаления: {}\nВсего: {:.1} с\n\n",
+            crate::updater::VERSION,
+            sys::now_string(),
+            si.cpu,
+            si.logical,
+            si.disk_kind(),
+            self.threads,
+            total_ms as f64 / 1000.0
+        );
+        for (i, c) in CATEGORIES.iter().enumerate() {
+            if !sel[i] {
+                continue;
+            }
+            let st = &self.stats[i];
+            let ms = st.elapsed_ms.load(Relaxed);
+            let del = st.deleted_files.load(Relaxed);
+            let rate = if ms > 0 { del * 1000 / ms } else { del };
+            out += &format!(
+                "{:<32} {:>10}  удалено {:>7}  пропущено {:>6}  {:>7.2} с  {:>7} файлов/с\n",
+                c.name,
+                sys::fmt_size(st.freed_bytes.load(Relaxed)),
+                del,
+                st.skipped_files.load(Relaxed),
+                ms as f64 / 1000.0,
+                rate
+            );
+        }
+        let _ = fs::write(sys::data_dir().join("last_clean.txt"), out);
     }
 
     // ---------- анализ ----------
@@ -277,22 +345,34 @@ impl Engine {
     }
 
     fn scan_dir(&self, dir: &Path, st: &Stats) {
+        if let Some(h) = ntfs::open_dir_path(dir, false) {
+            self.scan_handle(&h, st);
+        }
+    }
+
+    fn scan_handle(&self, dir: &ntfs::Handle, st: &Stats) {
         if self.cancel.load(Relaxed) {
             return;
         }
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        let entries: Vec<fs::DirEntry> = rd.flatten().collect();
-        entries.par_iter().for_each(|e| {
-            let Ok(ft) = e.file_type() else { return };
-            if ft.is_symlink() || ft.is_symlink_dir() || ft.is_symlink_file() {
-                return;
+        let entries = ntfs::list(dir);
+        let (mut bytes, mut files) = (0u64, 0u64);
+        let mut subdirs = Vec::new();
+        for e in &entries {
+            if e.is_link() {
+                continue; // ссылки не учитываем и внутрь не заходим
             }
-            if ft.is_dir() {
-                self.scan_dir(&e.path(), st);
+            if e.is_dir() {
+                subdirs.push(e);
             } else {
-                let len = e.metadata().map(|m| m.len()).unwrap_or(0);
-                st.found_bytes.fetch_add(len, Relaxed);
-                st.found_files.fetch_add(1, Relaxed);
+                bytes += e.size;
+                files += 1;
+            }
+        }
+        st.found_bytes.fetch_add(bytes, Relaxed);
+        st.found_files.fetch_add(files, Relaxed);
+        subdirs.par_iter().for_each(|e| {
+            if let Some(h) = ntfs::open_subdir(dir, &e.name, false) {
+                self.scan_handle(&h, st);
             }
         });
     }
@@ -301,20 +381,19 @@ impl Engine {
 
     fn clean_target(&self, t: &Target, st: &Stats) {
         match t {
-            Target::Contents(p) => {
+            Target::Contents(p) | Target::FilesOnly(p) => {
                 if safe_root(p) {
-                    self.clean_dir(p, st, true);
-                }
-            }
-            Target::FilesOnly(p) => {
-                if safe_root(p) {
-                    self.clean_dir(p, st, false);
+                    if let Some(h) = ntfs::open_dir_path(p, false) {
+                        self.purge(&h, st, matches!(t, Target::Contents(_)));
+                    }
                 }
             }
             Target::Tree(p) => {
-                if safe_root(p) && p.is_dir() {
-                    self.clean_dir(p, st, true);
-                    remove_dir(p);
+                if safe_root(p) {
+                    if let Some(h) = ntfs::open_dir_path(p, true) {
+                        self.purge(&h, st, true);
+                        ntfs::delete_handle(&h);
+                    }
                 }
             }
             Target::Match(dir, pre, suf) => {
@@ -323,36 +402,53 @@ impl Engine {
         }
     }
 
-    fn clean_dir(&self, dir: &Path, st: &Stats, remove_subdirs: bool) {
+    /// Очистить содержимое открытого каталога. Файлы удаляются пачками параллельно,
+    /// подкаталоги обходятся параллельно, всё — относительно дескриптора родителя.
+    fn purge(&self, dir: &ntfs::Handle, st: &Stats, remove_subdirs: bool) {
         if self.cancel.load(Relaxed) {
             return;
         }
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        let entries: Vec<fs::DirEntry> = rd.flatten().collect();
-        entries.par_iter().for_each(|e| {
+        let entries = ntfs::list(dir);
+        let mut files = Vec::with_capacity(entries.len());
+        let mut subdirs = Vec::new();
+        for e in &entries {
+            if e.is_link() {
+                // Ссылку/точку соединения удаляем как объект, внутрь не заходим.
+                if remove_subdirs {
+                    ntfs::delete_entry(dir, &e.name);
+                }
+            } else if e.is_dir() {
+                subdirs.push(e);
+            } else {
+                files.push(e);
+            }
+        }
+        files.sort_unstable_by_key(|e| e.id);
+        subdirs.sort_unstable_by_key(|e| e.id);
+        let work = |chunk: &[&ntfs::Entry]| {
             if self.cancel.load(Relaxed) {
                 return;
             }
-            let Ok(ft) = e.file_type() else { return };
-            let path = e.path();
-            // Ссылки и точки соединения: удаляем саму ссылку, внутрь не заходим.
-            if ft.is_symlink() || ft.is_symlink_dir() || ft.is_symlink_file() {
-                if remove_subdirs {
-                    let ok = if ft.is_symlink_dir() { fs::remove_dir(&path).is_ok() } else { fs::remove_file(&path).is_ok() };
-                    if !ok {
-                        sys::force_delete(&path);
-                    }
+            let (mut freed, mut ok, mut bad) = (0u64, 0u64, 0u64);
+            for e in chunk {
+                if ntfs::delete_entry(dir, &e.name) {
+                    freed += e.size;
+                    ok += 1;
+                } else {
+                    bad += 1; // файл занят — пропускаем
                 }
-                return;
             }
-            if ft.is_dir() {
-                self.clean_dir(&path, st, remove_subdirs);
+            st.freed_bytes.fetch_add(freed, Relaxed);
+            st.deleted_files.fetch_add(ok, Relaxed);
+            st.skipped_files.fetch_add(bad, Relaxed);
+        };
+        files.par_chunks(64).for_each(work);
+        subdirs.par_iter().for_each(|e| {
+            if let Some(h) = ntfs::open_subdir(dir, &e.name, remove_subdirs) {
+                self.purge(&h, st, remove_subdirs);
                 if remove_subdirs {
-                    remove_dir(&path);
+                    ntfs::delete_handle(&h);
                 }
-            } else {
-                let len = e.metadata().map(|m| m.len()).unwrap_or(0);
-                delete_file(&path, len, st);
             }
         });
     }
@@ -366,12 +462,6 @@ fn delete_file(path: &Path, len: u64, st: &Stats) {
     } else {
         // Файл занят другой программой — пропускаем.
         st.skipped_files.fetch_add(1, Relaxed);
-    }
-}
-
-fn remove_dir(p: &Path) {
-    if fs::remove_dir(p).is_err() {
-        sys::force_delete(p);
     }
 }
 
@@ -659,6 +749,11 @@ fn targets(id: &str) -> Vec<Target> {
                 t.push(Target::Contents(p.join(".cache\\pip")));
             }
         }
+        "recycle" => {
+            for sid in subdirs(Path::new("C:\\$Recycle.Bin")) {
+                t.push(Target::Contents(sid));
+            }
+        }
         "prefetch" => {
             t.push(Target::Contents(w.join("Prefetch")));
         }
@@ -731,5 +826,86 @@ mod tests {
         assert!(!safe_root(Path::new(r"C:\Users\")));
         assert!(safe_root(Path::new(r"C:\Windows\Temp")));
         assert!(safe_root(Path::new(r"C:\Windows.old")));
+    }
+    fn make_tree(root: &Path, dirs: usize, per_dir: usize) {
+        (0..dirs).into_par_iter().for_each(|d| {
+            let sub = root.join(format!("d{d}")).join("inner");
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..per_dir {
+                fs::write(sub.join(format!("f{f}.tmp")), b"0123456789abcdef").unwrap();
+            }
+        });
+    }
+
+    /// Замер: старый способ (std::fs + rayon) против нового (NT API). Запуск:
+    /// cargo test --release bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_delete() {
+        let base = PathBuf::from(std::env::var("CPLUS_TEST_DIR").expect("CPLUS_TEST_DIR")).join("bench");
+        let (dirs, per) = (200, 100); // 20 000 файлов
+        let n = (dirs * per) as f64;
+
+        let _ = fs::remove_dir_all(&base);
+        make_tree(&base, dirs, per);
+        let t = std::time::Instant::now();
+        fn old_way(dir: &Path) {
+            let entries: Vec<fs::DirEntry> = fs::read_dir(dir).unwrap().flatten().collect();
+            entries.par_iter().for_each(|e| {
+                let ft = e.file_type().unwrap();
+                if ft.is_dir() {
+                    old_way(&e.path());
+                    let _ = fs::remove_dir(e.path());
+                } else {
+                    let _ = e.metadata();
+                    let _ = fs::remove_file(e.path());
+                }
+            });
+        }
+        old_way(&base);
+        let old = t.elapsed().as_secs_f64();
+
+        let _ = fs::remove_dir_all(&base);
+        make_tree(&base, dirs, per);
+        let mut new = 0.0;
+        for th in [2usize, 4, 8, 12, 24] {
+            let _ = fs::remove_dir_all(&base);
+            make_tree(&base, dirs, per);
+            let e = Engine::with_threads(th);
+            let st = Stats::default();
+            let t = std::time::Instant::now();
+            e.pool.install(|| e.clean_target(&Target::Contents(base.clone()), &st));
+            new = t.elapsed().as_secs_f64();
+            assert_eq!(st.deleted_files.load(Relaxed), (dirs * per) as u64);
+            assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+            println!("  новый, {th} потоков: {:.0} файлов/с", n / new);
+        }
+        let e = Engine::new();
+
+        let si = sys::system_info();
+        println!("CPU: {} | логических: {} | диск: {} | потоков: {}", si.cpu, si.logical, si.disk_kind(), e.threads);
+        println!("старый способ: {:.2} с = {:.0} файлов/с", old, n / old);
+        println!("новый способ:  {:.2} с = {:.0} файлов/с  (x{:.1})", new, n / new, old / new);
+        let _ = fs::remove_dir_all(&base);
+    }
+    /// Замер очистки корзины. Перед запуском корзина должна содержать ТОЛЬКО тестовые файлы.
+    /// CPLUS_RECYCLE_MODE=nt | shell
+    #[test]
+    #[ignore]
+    fn bench_recycle() {
+        let mode = std::env::var("CPLUS_RECYCLE_MODE").unwrap_or_default();
+        let e = Engine::new();
+        let st = Stats::default();
+        e.pool.install(|| targets("recycle").par_iter().for_each(|t| e.scan_target(t, &st)));
+        let files = st.found_files.load(Relaxed);
+        let t = std::time::Instant::now();
+        if mode == "shell" {
+            sys::empty_recycle_bin();
+        } else {
+            e.pool.install(|| targets("recycle").par_iter().for_each(|t| e.clean_target(t, &st)));
+            sys::refresh_recycle_bin_icon();
+        }
+        let dt = t.elapsed().as_secs_f64();
+        println!("корзина [{mode}]: {files} файлов за {dt:.2} с = {:.0} файлов/с, осталось {}", files as f64 / dt, sys::recycle_bin_size());
     }
 }

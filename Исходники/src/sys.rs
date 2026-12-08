@@ -67,6 +67,11 @@ pub fn empty_recycle_bin() -> bool {
     }
 }
 
+/// Обновить значок корзины (на уже пустой корзине вызов мгновенный).
+pub fn refresh_recycle_bin_icon() {
+    empty_recycle_bin();
+}
+
 /// Включает привилегии резервного копирования/восстановления — позволяет удалять файлы
 /// с жёсткими правами (например, в Windows.old). Работает только под администратором.
 pub fn enable_privileges() {
@@ -213,6 +218,133 @@ pub fn data_dir() -> PathBuf {
     let p = PathBuf::from(base).join("C+ Cleaner");
     let _ = std::fs::create_dir_all(&p);
     p
+}
+
+// ---------- процессор и диск ----------
+
+pub struct SystemInfo {
+    pub cpu: String,
+    pub logical: usize,
+    /// Some(true) — SSD/NVMe, Some(false) — HDD, None — не удалось определить.
+    pub ssd: Option<bool>,
+}
+
+impl SystemInfo {
+    /// Сколько потоков ввода-вывода использовать для удаления.
+    /// Удаление упирается в диск, а не в вычисления: на SSD/NVMe помогает много
+    /// параллельных запросов, на HDD — немного (очередь NCQ из 4 запросов даёт диску
+    /// переупорядочить чтения), иначе головка мечется и скорость падает в десятки раз.
+    pub fn io_threads(&self) -> usize {
+        match self.ssd {
+            Some(false) => 4,
+            _ => self.logical.clamp(8, 24),
+        }
+    }
+
+    pub fn vendor(&self) -> &'static str {
+        let c = self.cpu.to_lowercase();
+        if c.contains("amd") || c.contains("ryzen") {
+            "AMD"
+        } else if c.contains("intel") {
+            "Intel"
+        } else {
+            ""
+        }
+    }
+
+    pub fn disk_kind(&self) -> &'static str {
+        match self.ssd {
+            Some(true) => "SSD",
+            Some(false) => "HDD",
+            None => "диск",
+        }
+    }
+}
+
+pub fn system_info() -> &'static SystemInfo {
+    static INFO: std::sync::OnceLock<SystemInfo> = std::sync::OnceLock::new();
+    INFO.get_or_init(|| SystemInfo {
+        cpu: cpu_name(),
+        logical: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+        ssd: drive_is_ssd('C'),
+    })
+}
+
+fn cpu_name() -> String {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let key = wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
+    let val = wide("ProcessorNameString");
+    let mut buf = [0u16; 256];
+    let mut len = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut len,
+        )
+    };
+    if r != 0 {
+        return String::new();
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..n]).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Определение SSD через «штраф за позиционирование» (seek penalty) тома.
+fn drive_is_ssd(letter: char) -> Option<bool> {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    #[repr(C)]
+    struct Query {
+        property_id: u32,
+        query_type: u32,
+        extra: [u8; 4],
+    }
+    #[repr(C)]
+    struct SeekPenalty {
+        version: u32,
+        size: u32,
+        incurs_seek_penalty: u8,
+        pad: [u8; 3],
+    }
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    let path = wide(format!("\\\\.\\{letter}:"));
+    unsafe {
+        let h = CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return None;
+        }
+        let q = Query { property_id: 7, query_type: 0, extra: [0; 4] }; // StorageDeviceSeekPenaltyProperty
+        let mut out = SeekPenalty { version: 0, size: 0, incurs_seek_penalty: 0, pad: [0; 3] };
+        let mut ret = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &q as *const _ as *const _,
+            std::mem::size_of::<Query>() as u32,
+            &mut out as *mut _ as *mut _,
+            std::mem::size_of::<SeekPenalty>() as u32,
+            &mut ret,
+            std::ptr::null_mut(),
+        ) != 0;
+        CloseHandle(h);
+        if ok && ret >= 9 {
+            Some(out.incurs_seek_penalty == 0)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn fmt_size(b: u64) -> String {

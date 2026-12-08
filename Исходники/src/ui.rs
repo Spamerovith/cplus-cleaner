@@ -266,7 +266,7 @@ impl App {
 
         // Низ панели: состояние диска и автоочистки
         let avail = ui.available_height();
-        ui.add_space((avail - 158.0).max(8.0));
+        ui.add_space((avail - 196.0).max(8.0));
         let (total, free) = self.disk;
         let used = total.saturating_sub(free);
         let frac = if total > 0 { used as f32 / total as f32 } else { 0.0 };
@@ -286,6 +286,24 @@ impl App {
                 bar(ui, frac, usage_color(frac), 6.0);
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(format!("свободно {}", sys::fmt_size(free))).size(12.0).color(DIM));
+                let si = sys::system_info();
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(egui::RichText::new(short_cpu(&si.cpu, si.vendor())).size(11.0).color(FAINT)).truncate());
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{} · {} потоков удаления", si.disk_kind(), self.engine.threads))
+                            .size(11.0)
+                            .color(FAINT),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(format!(
+                    "{}\nЛогических ядер: {}\nДиск C: {}\nПотоков удаления: {}",
+                    si.cpu,
+                    si.logical,
+                    si.disk_kind(),
+                    self.engine.threads
+                ));
             });
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -455,9 +473,27 @@ impl App {
                         ui.add(egui::Spinner::new().size(14.0).color(CYAN));
                         ui.label(egui::RichText::new(&phase).size(13.0).color(TEXT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let secs = self.job_started.elapsed().as_secs();
+                            let el = self.job_started.elapsed().as_secs_f64();
+                            let secs = el as u64;
                             let txt = if self.job == Some(Job::Clean) {
-                                format!("удалено {} · пропущено {} · {} · {} с", s.deleted, s.skipped, sys::fmt_size(s.freed), secs)
+                                let del_t = self
+                                    .engine
+                                    .clean_started
+                                    .lock()
+                                    .unwrap()
+                                    .map(|t| t.elapsed().as_secs_f64())
+                                    .unwrap_or(el);
+                                let rate = if del_t > 0.3 { (s.deleted as f64 / del_t) as u64 } else { 0 };
+                                let mbs = if del_t > 0.3 { s.freed as f64 / del_t } else { 0.0 } as u64;
+                                format!(
+                                    "{} файлов/с · {}/с · удалено {} · пропущено {} · {} · {} с",
+                                    rate,
+                                    sys::fmt_size(mbs),
+                                    s.deleted,
+                                    s.skipped,
+                                    sys::fmt_size(s.freed),
+                                    secs
+                                )
                             } else {
                                 format!("{} с", secs)
                             };
@@ -600,7 +636,12 @@ impl App {
                 let freed = st.freed_bytes.load(Relaxed);
                 let skipped = st.skipped_files.load(Relaxed);
                 p.text(pos2(rx, cy - 8.0), Align2::RIGHT_CENTER, format!("−{}", sys::fmt_size(freed)), FontId::new(14.5, semi()), GREEN);
-                let sub = if skipped > 0 { format!("пропущено {}", skipped) } else { "готово".to_string() };
+                let ms = st.elapsed_ms.load(Relaxed);
+                let del = st.deleted_files.load(Relaxed);
+                let mut sub = format!("{} файлов · {:.1} с", del, ms as f64 / 1000.0);
+                if skipped > 0 {
+                    sub += &format!(" · пропущено {}", skipped);
+                }
                 p.text(pos2(rx, cy + 11.0), Align2::RIGHT_CENTER, sub, FontId::new(11.5, FontFamily::Proportional), FAINT);
             }
             CatState::Scanned => {
@@ -973,6 +1014,34 @@ fn ring(ui: &mut Ui, frac: f32, radius: f32) {
     }
     p.text(c - vec2(0.0, 6.0), Align2::CENTER_CENTER, format!("{:.0}%", frac * 100.0), FontId::new(20.0, bold()), TEXT);
     p.text(c + vec2(0.0, 14.0), Align2::CENTER_CENTER, "занято", FontId::new(11.0, FontFamily::Proportional), DIM);
+}
+
+/// «AMD Ryzen 5 5600 6-Core Processor» → «Ryzen 5 5600», «Intel(R) Core(TM) i7-12700K» → «Core i7-12700K».
+fn short_cpu(name: &str, vendor: &str) -> String {
+    let mut s = name.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+    for cut in [" with ", " CPU @", " @ ", " Processor"] {
+        if let Some(i) = s.find(cut) {
+            s.truncate(i);
+        }
+    }
+    let all: Vec<&str> = s.split_whitespace().collect();
+    // «13th Gen» и подобное — убрать
+    let words: Vec<&str> = all
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| **w != "Gen" && all.get(i + 1) != Some(&"Gen"))
+        .map(|(_, w)| *w)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter(|w| !w.ends_with("-Core") && !w.ends_with("-core") && *w != "AMD" && *w != "Intel" && *w != "CPU")
+        .collect();
+    let short = words.join(" ");
+    match (vendor, short.is_empty()) {
+        ("", true) => "Процессор".into(),
+        (v, true) => v.into(),
+        ("", false) => short,
+        (v, false) => format!("{v} {short}"),
+    }
 }
 
 fn usage_color(frac: f32) -> Color32 {

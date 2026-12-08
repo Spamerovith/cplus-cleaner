@@ -2,6 +2,7 @@
 
 mod cleaner;
 mod icon_art;
+mod ntfs;
 mod settings;
 mod sys;
 mod ui;
