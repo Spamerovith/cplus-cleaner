@@ -131,7 +131,22 @@ pub fn install(url: &str) -> Result<(), String> {
         let _ = std::fs::rename(&old, &exe);
         return Err(format!("Не удалось заменить файл: {e}"));
     }
-    Command::new(&exe).spawn().map_err(|e| e.to_string())?;
+    // ShellExecute сам запросит повышение прав, если оно нужно.
+    let file = sys::wide(exe.as_os_str());
+    let verb = sys::wide("open");
+    let h = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if (h as isize) <= 32 {
+        return Err("Обновление установлено. Перезапустите программу".into());
+    }
     std::process::exit(0);
 }
 
