@@ -266,7 +266,7 @@ impl App {
 
         // Низ панели: состояние диска и автоочистки
         let avail = ui.available_height();
-        ui.add_space((avail - 196.0).max(8.0));
+        ui.add_space((avail - 222.0).max(8.0));
         let (total, free) = self.disk;
         let used = total.saturating_sub(free);
         let frac = if total > 0 { used as f32 / total as f32 } else { 0.0 };
